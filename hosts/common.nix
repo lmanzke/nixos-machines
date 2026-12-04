@@ -20,6 +20,12 @@
   services.cloud-init = {
     enable = true;
     network.enable = true;
+    # NixOS generates the SSH host keys (sshd-keygen). Left on, cloud-init generates them in
+    # the same second on the first boot, and whichever comes second fails.
+    settings = {
+      ssh_deletekeys = false;
+      ssh_genkeytypes = [ ];
+    };
   };
   networking.useNetworkd = true;
   networking.useDHCP = false;
