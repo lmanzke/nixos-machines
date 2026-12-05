@@ -45,7 +45,7 @@ Options:
                        repository ignore it; their logins are in ssh-keys.nix.
   --branch NAME        Branch to install from (default: main).
   --flake-dir DIR      Directory in the repository that holds flake.nix (default: .).
-  --deploy-key FILE    Private SSH key for the clone, instead of the one in the ISO.
+  --deploy-key FILE    Private SSH key for the clone, for a private repository (SSH URL).
                        It is written to the snippet file on this host, readable by root only.
   --storage NAME       Storage for the disk and cloud-init drive (default: local-lvm).
   --file-storage NAME  Directory storage for the ISO and the snippet (default: local).

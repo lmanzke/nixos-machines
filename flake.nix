@@ -7,10 +7,21 @@
       url = "github:nix-community/disko";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    impermanence = {
+      url = "github:nix-community/impermanence";
+      inputs.nixpkgs.follows = "nixpkgs";
+      # Only its home-manager module uses this; the NixOS module here does not.
+      inputs.home-manager.follows = "";
+    };
   };
 
   outputs =
-    { nixpkgs, disko, ... }:
+    {
+      nixpkgs,
+      disko,
+      impermanence,
+      ...
+    }:
     let
       system = "x86_64-linux";
 
@@ -22,6 +33,8 @@
           inherit system;
           modules = [
             disko.nixosModules.disko
+            impermanence.nixosModules.impermanence
+            ./modules/erase-your-darlings.nix
             ./hosts/common.nix
             ./hosts/${name}
             { networking.hostName = name; }

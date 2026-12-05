@@ -10,17 +10,20 @@
 #   nixos_config_repo         repository to clone        (default: defaultRepo below)
 #   nixos_config_branch       branch                     (default: main)
 #   nixos_config_flake_dir    directory with flake.nix   (default: .)
-#   nixos_install_deploy_key  private key for the clone  (default: ./deploy-key)
+#   nixos_install_deploy_key  private key for the clone  (default: none)
 #
-# ./deploy-key is committed on purpose. It is a read-only deploy key for this one repository,
-# and it has to be in the image: the installer needs to clone before anything else exists.
+# The default repository is public and cloned over HTTPS, so the image holds no key. For a
+# private repository, give an SSH URL and a read-only deploy key on the cloud-init drive
+# (scripts/create-vm.sh --repo ... --deploy-key ...). The key then lives on the Proxmox host
+# and in that one VM, not in an image that gets copied around.
 {
+  config,
   pkgs,
   modulesPath,
   ...
 }:
 let
-  defaultRepo = "git@github.com:lmanzke/nixos-machines.git";
+  defaultRepo = "https://github.com/lmanzke/nixos-machines.git";
 
   install = pkgs.writeShellApplication {
     name = "install-nixos";
@@ -33,6 +36,8 @@ let
       nix
       nixos-install-tools
       systemd
+      # zpool, to hand a ZFS pool over cleanly after the install.
+      config.boot.zfs.package
     ];
     text = ''
       # disko's CLI evaluates its own cli.nix with <nixpkgs>, which a systemd unit has no
@@ -87,13 +92,12 @@ let
       echo "=== Installing $hostname (hostname from $source) from $repo, branch $branch ==="
 
       # --- Clone ---
-      install -m 700 -d /root/.ssh
-      install -m 600 ${./deploy-key} /root/.ssh/deploy-key
       if [ -n "$cidata_key" ]; then
         echo "Using the clone key from the cloud-init drive."
-        printf '%s\n' "$cidata_key" > /root/.ssh/deploy-key
+        install -m 700 -d /root/.ssh
+        (umask 077; printf '%s\n' "$cidata_key" > /root/.ssh/deploy-key)
+        export GIT_SSH_COMMAND="ssh -i /root/.ssh/deploy-key -o IdentitiesOnly=yes"
       fi
-      export GIT_SSH_COMMAND="ssh -i /root/.ssh/deploy-key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
       rm -rf /tmp/machines
       git clone -b "$branch" "$repo" /tmp/machines
       cd "/tmp/machines/$flake_dir"
@@ -126,6 +130,11 @@ let
       # --- Partition, install, reboot ---
       disko --mode disko --flake ".#$hostname"
       nixos-install --flake ".#$hostname" --no-root-passwd
+
+      # A ZFS pool still imported here would look "in use by another system" to the installed
+      # machine, which then refuses to import it. Export it. Harmless when there is no pool.
+      umount -R /mnt
+      zpool export -a
 
       echo "=== Installed. Rebooting in 5 seconds. ==="
       sleep 5
