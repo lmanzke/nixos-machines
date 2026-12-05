@@ -100,6 +100,39 @@ their real mountpoints instead of `mountpoint=legacy`, disko creates the pool an
 snapshot, and the kept paths are bind mounts made by the
 [impermanence](https://github.com/nix-community/impermanence) module.
 
+## Secrets
+
+A machine that decrypts secrets with [sops-nix](https://github.com/Mic92/sops-nix) needs a
+private key before its first boot. It is not in the image: an image is copied around and
+would carry one key for every machine. Each machine gets its own, handed over when the VM
+is created.
+
+```
+age-keygen -o web1.age        # prints the public key; add it to .sops.yaml, re-encrypt, push
+scripts/create-vm.sh ... --name web1 --age-key web1.age
+```
+
+The installer writes it to `/persist/var/lib/sops-nix/key.txt`, readable by root only (to
+`/var/lib/sops-nix/key.txt` on a machine without `/persist`). Point sops-nix at it:
+
+```nix
+sops.age.keyFile = "/persist/var/lib/sops-nix/key.txt";
+```
+
+On its way the key sits in two places: the VM's snippet file on the Proxmox host
+(`/var/lib/vz/snippets/self-install-<name>.yml`, mode 0600) and the VM's cloud-init drive,
+which root inside the VM can read. Once the machine is installed neither is needed. On the
+Proxmox host:
+
+```
+qm set <vmid> --delete cicustom
+rm /var/lib/vz/snippets/self-install-<name>.yml
+```
+
+Proxmox rewrites the cloud-init drive without the key the next time the VM is started. Keep
+your own copy of the key file somewhere safe (a password manager), or delete it and generate
+a new one if the machine is ever reinstalled.
+
 ## A private repository
 
 This repository is public, so the installer clones it over HTTPS and the image holds no key.

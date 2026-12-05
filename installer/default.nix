@@ -11,6 +11,7 @@
 #   nixos_config_branch       branch                     (default: main)
 #   nixos_config_flake_dir    directory with flake.nix   (default: .)
 #   nixos_install_deploy_key  private key for the clone  (default: none)
+#   nixos_install_age_key     the machine's age key, for sops-nix (default: none)
 #
 # The default repository is public and cloned over HTTPS, so the image holds no key. For a
 # private repository, give an SSH URL and a read-only deploy key on the cloud-init drive
@@ -50,6 +51,7 @@ let
       branch="main"
       flake_dir="."
       cidata_key=""
+      age_key=""
 
       # --- Hostname and overrides from the Proxmox cloud-init drive ---
       if [ -z "$hostname" ] && [ -e /dev/disk/by-label/cidata ]; then
@@ -66,6 +68,7 @@ let
           b=$(field vendor-data .nixos_config_branch)
           d=$(field vendor-data .nixos_config_flake_dir)
           cidata_key=$(field vendor-data .nixos_install_deploy_key)
+          a=$(field vendor-data .nixos_install_age_key)
           umount "$cidata"
           if [ -n "$h" ]; then
             hostname="$h"
@@ -73,6 +76,7 @@ let
             if [ -n "$r" ]; then repo="$r"; fi
             if [ -n "$b" ]; then branch="$b"; fi
             if [ -n "$d" ]; then flake_dir="$d"; fi
+            age_key="$a"
           fi
         fi
         rmdir "$cidata" 2>/dev/null || true
@@ -130,6 +134,19 @@ let
       # --- Partition, install, reboot ---
       disko --mode disko --flake ".#$hostname"
       nixos-install --flake ".#$hostname" --no-root-passwd
+
+      # --- The machine's age key, where sops-nix looks for it ---
+      # On a machine whose root is erased on every boot it has to be under /persist.
+      if [ -n "$age_key" ]; then
+        if mountpoint -q /mnt/persist; then
+          key_dir=/mnt/persist/var/lib/sops-nix
+        else
+          key_dir=/mnt/var/lib/sops-nix
+        fi
+        install -m 700 -d "$key_dir"
+        (umask 077; printf '%s\n' "$age_key" > "$key_dir/key.txt")
+        echo "Wrote the age key to ''${key_dir#/mnt}/key.txt."
+      fi
 
       # A ZFS pool still imported here would look "in use by another system" to the installed
       # machine, which then refuses to import it. Export it. Harmless when there is no pool.

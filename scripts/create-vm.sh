@@ -47,6 +47,10 @@ Options:
   --flake-dir DIR      Directory in the repository that holds flake.nix (default: .).
   --deploy-key FILE    Private SSH key for the clone, for a private repository (SSH URL).
                        It is written to the snippet file on this host, readable by root only.
+  --age-key FILE       The machine's age private key (from age-keygen), for sops-nix. The
+                       installer puts it at /persist/var/lib/sops-nix/key.txt (without
+                       /persist on a machine that has none). It travels in the same
+                       snippet file; see the README for removing it afterwards.
   --storage NAME       Storage for the disk and cloud-init drive (default: local-lvm).
   --file-storage NAME  Directory storage for the ISO and the snippet (default: local).
   --bridge NAME        Network bridge (default: vmbr0).
@@ -78,7 +82,7 @@ fail() {
 }
 
 NAME="" VMID="" IP="" GATEWAY="" SSH_KEY="" REPO="" ISO=""
-BRANCH="main" FLAKE_DIR="." DEPLOY_KEY="" STORAGE="local-lvm" FILE_STORAGE="local"
+BRANCH="main" FLAKE_DIR="." DEPLOY_KEY="" AGE_KEY="" STORAGE="local-lvm" FILE_STORAGE="local"
 BRIDGE="vmbr0" VLAN="" DNS="" CI_USER="nixos" CORES=2 MEMORY=4096 DISK=20
 CPU="x86-64-v2-AES" START=1 DRY_RUN=0 HOST="" SUDO=0
 # Set only by this script when it runs itself on the Proxmox host during a remote dry run:
@@ -125,6 +129,7 @@ while [ $# -gt 0 ]; do
     --branch) BRANCH="$2" ;;
     --flake-dir) FLAKE_DIR="$2" ;;
     --deploy-key) DEPLOY_KEY="$2" ;;
+    --age-key) AGE_KEY="$2" ;;
     --storage) STORAGE="$2" ;;
     --file-storage) FILE_STORAGE="$2" ;;
     --bridge) BRIDGE="$2" ;;
@@ -158,6 +163,9 @@ DNS="${DNS:-$GATEWAY}"
 if [ -n "$HOST" ]; then
   [ -z "$SSH_KEY" ] || [ -r "$SSH_KEY" ] || fail "cannot read --ssh-key $SSH_KEY"
   [ -z "$DEPLOY_KEY" ] || [ -r "$DEPLOY_KEY" ] || fail "cannot read --deploy-key $DEPLOY_KEY"
+[ -z "$AGE_KEY" ] || [ -r "$AGE_KEY" ] || fail "cannot read --age-key $AGE_KEY"
+[ -z "$AGE_KEY" ] || grep -q '^AGE-SECRET-KEY-' "$AGE_KEY" ||
+  fail "--age-key $AGE_KEY holds no AGE-SECRET-KEY- line; it must be the private key file"
 
   # shellcheck disable=SC2206 # SSH_OPTS is a list of options, split on purpose.
   SSH_ARGS=(${SSH_OPTS:-})
@@ -191,6 +199,10 @@ if [ -n "$HOST" ]; then
   if [ -n "$DEPLOY_KEY" ]; then
     upload "$DEPLOY_KEY" "$REMOTE_TMP/deploy-key"
     REMOTE_ARGS+=(--deploy-key "$REMOTE_TMP/deploy-key")
+  fi
+  if [ -n "$AGE_KEY" ]; then
+    upload "$AGE_KEY" "$REMOTE_TMP/age-key"
+    REMOTE_ARGS+=(--age-key "$REMOTE_TMP/age-key")
   fi
 
   case "$ISO" in
@@ -228,6 +240,9 @@ command -v qm >/dev/null && command -v pvesm >/dev/null ||
   fail "qm and pvesm not found: run this on the Proxmox host"
 [ -z "$SSH_KEY" ] || [ -r "$SSH_KEY" ] || fail "cannot read --ssh-key $SSH_KEY"
 [ -z "$DEPLOY_KEY" ] || [ -r "$DEPLOY_KEY" ] || fail "cannot read --deploy-key $DEPLOY_KEY"
+[ -z "$AGE_KEY" ] || [ -r "$AGE_KEY" ] || fail "cannot read --age-key $AGE_KEY"
+[ -z "$AGE_KEY" ] || grep -q '^AGE-SECRET-KEY-' "$AGE_KEY" ||
+  fail "--age-key $AGE_KEY holds no AGE-SECRET-KEY- line; it must be the private key file"
 
 # `qm status` of an id that does not exist exits 2 ("Configuration file ... does not exist");
 # of one that does, 0. Measured on pve3 (PVE 9), 2026-12-04.
@@ -279,6 +294,10 @@ write_snippet() {
       echo "nixos_install_deploy_key: |"
       sed 's/^/  /' "$DEPLOY_KEY"
     fi
+    if [ -n "$AGE_KEY" ]; then
+      echo "nixos_install_age_key: |"
+      sed 's/^/  /' "$AGE_KEY"
+    fi
   } >"$1"
 }
 
@@ -302,10 +321,11 @@ if [ "$DRY_RUN" -eq 1 ]; then
     present) echo "  (ISO $ISO_DIR/$ISO_NAME is already there)" ;;
   esac
   echo "  write $SNIPPET (mode 0600):"
-  DEPLOY_KEY_REAL="$DEPLOY_KEY"
-  # The dry run shows the snippet without the key.
-  DEPLOY_KEY="" write_snippet /dev/stdout | sed 's/^/    /'
+  DEPLOY_KEY_REAL="$DEPLOY_KEY" AGE_KEY_REAL="$AGE_KEY"
+  # The dry run shows the snippet without the keys.
+  DEPLOY_KEY="" AGE_KEY="" write_snippet /dev/stdout | sed 's/^/    /'
   [ -z "$DEPLOY_KEY_REAL" ] || echo "    nixos_install_deploy_key: (contents of $DEPLOY_KEY_REAL)"
+  [ -z "$AGE_KEY_REAL" ] || echo "    nixos_install_age_key: (contents of $AGE_KEY_REAL)"
   echo "  $(printf '%q ' "${QM_CREATE[@]}")"
   [ "$START" -eq 0 ] || echo "  qm start $VMID"
   exit 0
