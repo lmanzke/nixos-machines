@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 # Create a Proxmox VM that installs NixOS onto itself, with no Pulumi and no clone template.
 #
-# Run as root ON the Proxmox host. The VM gets a blank disk, the installer ISO (installer/ in
+# Run it from your own computer with --host, and it does its work on the Proxmox host over
+# SSH: it uploads the files it needs (the ISO if the host does not have it yet), then runs
+# itself there. Without --host it runs on the machine it is started on, which must then be
+# the Proxmox host, as root.
+#
+# The VM gets a blank disk, the installer ISO (installer/ in
 # this repository) and a cloud-init drive, and boots disk first, ISO second. On its first boot
 # the blank disk does not boot, so the ISO does. The installer reads the VM's name from the
 # cloud-init drive, clones this repository, partitions the disk with disko, runs nixos-install
@@ -13,15 +18,25 @@ set -euo pipefail
 
 usage() {
   cat <<'USAGE'
-Usage: create-vm.sh --name NAME --vmid ID --ip CIDR --gateway IP --iso FILE_OR_URL [options]
+Usage: create-vm.sh --host [USER@]PROXMOX --name NAME --vmid ID --ip CIDR --gateway IP \
+         --iso FILE_OR_URL [options]
 
 Required:
   --name NAME          VM name. Also the flake output that gets installed.
   --vmid ID            Proxmox VM id. Must be free.
   --ip CIDR            Static address with prefix, e.g. 192.168.1.50/24.
   --gateway IP         Default gateway.
-  --iso FILE_OR_URL    The installer ISO: a file already in the ISO storage (its file
-                       name), a local path to copy there, or an http(s) URL to download.
+  --iso FILE_OR_URL    The installer ISO: a path on this computer (uploaded once; a file
+                       of the same name already in the ISO storage is reused), the name of
+                       a file already in the ISO storage, or an http(s) URL the Proxmox
+                       host downloads.
+
+Where to run:
+  --host [USER@]HOST   The Proxmox host, reached with ssh. Extra ssh options (-i, -o) go in
+                       the SSH_OPTS environment variable. Leave --host out only when
+                       running this script on the Proxmox host itself.
+  --sudo               With --host: USER is not root, use sudo there (must not ask for a
+                       password).
 
 Options:
   --repo URL           Install from another repository than the one the ISO was built
@@ -65,7 +80,10 @@ fail() {
 NAME="" VMID="" IP="" GATEWAY="" SSH_KEY="" REPO="" ISO=""
 BRANCH="main" FLAKE_DIR="." DEPLOY_KEY="" STORAGE="local-lvm" FILE_STORAGE="local"
 BRIDGE="vmbr0" VLAN="" DNS="" CI_USER="nixos" CORES=2 MEMORY=4096 DISK=20
-CPU="x86-64-v2-AES" START=1 DRY_RUN=0
+CPU="x86-64-v2-AES" START=1 DRY_RUN=0 HOST="" SUDO=0
+# Set only by this script when it runs itself on the Proxmox host during a remote dry run:
+# the ISO was not uploaded, so its absence there is expected.
+ISO_PENDING=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -83,9 +101,20 @@ while [ $# -gt 0 ]; do
       shift
       continue
       ;;
+    --sudo)
+      SUDO=1
+      shift
+      continue
+      ;;
+    --iso-pending)
+      ISO_PENDING=1
+      shift
+      continue
+      ;;
   esac
   [ $# -ge 2 ] || die_usage "$1 needs a value"
   case "$1" in
+    --host) HOST="$2" ;;
     --name) NAME="$2" ;;
     --vmid) VMID="$2" ;;
     --ip) IP="$2" ;;
@@ -123,6 +152,76 @@ for number in CORES MEMORY DISK; do
 done
 [ -z "$VLAN" ] || [[ "$VLAN" =~ ^[0-9]+$ ]] || die_usage "--vlan must be a number"
 DNS="${DNS:-$GATEWAY}"
+[ "$SUDO" -eq 0 ] || [ -n "$HOST" ] || die_usage "--sudo only makes sense with --host"
+
+# ---- Remote mode: upload what is needed, then run this same script on the Proxmox host. ----
+if [ -n "$HOST" ]; then
+  [ -z "$SSH_KEY" ] || [ -r "$SSH_KEY" ] || fail "cannot read --ssh-key $SSH_KEY"
+  [ -z "$DEPLOY_KEY" ] || [ -r "$DEPLOY_KEY" ] || fail "cannot read --deploy-key $DEPLOY_KEY"
+
+  # shellcheck disable=SC2206 # SSH_OPTS is a list of options, split on purpose.
+  SSH_ARGS=(${SSH_OPTS:-})
+  AS_ROOT=()
+  [ "$SUDO" -eq 0 ] || AS_ROOT=(sudo)
+  # Runs one command on the Proxmox host, each argument quoted for the remote shell.
+  remote() {
+    ssh "${SSH_ARGS[@]}" "$HOST" "$(printf '%q ' "$@")"
+  }
+  upload() {
+    scp -q "${SSH_ARGS[@]}" "$1" "$HOST:$2"
+  }
+
+  REMOTE_TMP=$(remote mktemp -d /tmp/create-vm.XXXXXX) || fail "cannot reach $HOST over ssh"
+  # Removes the uploaded copies (the ISO has been copied into its storage by then).
+  trap 'remote rm -rf "$REMOTE_TMP" || true' EXIT
+
+  REMOTE_ARGS=(--name "$NAME" --vmid "$VMID" --ip "$IP" --gateway "$GATEWAY"
+    --branch "$BRANCH" --flake-dir "$FLAKE_DIR" --storage "$STORAGE"
+    --file-storage "$FILE_STORAGE" --bridge "$BRIDGE" --dns "$DNS" --user "$CI_USER"
+    --cores "$CORES" --memory "$MEMORY" --disk "$DISK" --cpu "$CPU")
+  [ -z "$REPO" ] || REMOTE_ARGS+=(--repo "$REPO")
+  [ -z "$VLAN" ] || REMOTE_ARGS+=(--vlan "$VLAN")
+  [ "$START" -eq 1 ] || REMOTE_ARGS+=(--no-start)
+  [ "$DRY_RUN" -eq 0 ] || REMOTE_ARGS+=(--dry-run)
+
+  if [ -n "$SSH_KEY" ]; then
+    upload "$SSH_KEY" "$REMOTE_TMP/ssh-key.pub"
+    REMOTE_ARGS+=(--ssh-key "$REMOTE_TMP/ssh-key.pub")
+  fi
+  if [ -n "$DEPLOY_KEY" ]; then
+    upload "$DEPLOY_KEY" "$REMOTE_TMP/deploy-key"
+    REMOTE_ARGS+=(--deploy-key "$REMOTE_TMP/deploy-key")
+  fi
+
+  case "$ISO" in
+    http://* | https://*) REMOTE_ARGS+=(--iso "$ISO") ;;
+    */*)
+      [ -r "$ISO" ] || fail "cannot read --iso $ISO"
+      ISO_BASENAME=$(basename "$ISO")
+      # Where the host would keep an ISO of this name; upload only if it is not there.
+      REMOTE_ISO=$(remote "${AS_ROOT[@]}" pvesm path "$FILE_STORAGE:iso/$ISO_BASENAME") ||
+        fail "storage '$FILE_STORAGE' on $HOST does not hold ISO images (or pvesm is missing there)"
+      if remote test -f "$REMOTE_ISO"; then
+        echo "ISO $ISO_BASENAME is already on $HOST; not uploading."
+        REMOTE_ARGS+=(--iso "$ISO_BASENAME")
+      elif [ "$DRY_RUN" -eq 1 ]; then
+        echo "Would upload $ISO to $HOST."
+        REMOTE_ARGS+=(--iso "$REMOTE_TMP/$ISO_BASENAME" --iso-pending)
+      else
+        echo "Uploading $ISO to $HOST ..."
+        upload "$ISO" "$REMOTE_TMP/$ISO_BASENAME"
+        REMOTE_ARGS+=(--iso "$REMOTE_TMP/$ISO_BASENAME")
+      fi
+      ;;
+    *) REMOTE_ARGS+=(--iso "$ISO") ;;
+  esac
+
+  # The script itself travels on stdin; nothing is installed on the host.
+  REMOTE_STATUS=0
+  ssh "${SSH_ARGS[@]}" "$HOST" "$(printf '%q ' "${AS_ROOT[@]}" bash -s -- "${REMOTE_ARGS[@]}")" <"$0" ||
+    REMOTE_STATUS=$?
+  exit "$REMOTE_STATUS"
+fi
 
 # ---- Checks. Nothing is created until all of them pass. ----
 command -v qm >/dev/null && command -v pvesm >/dev/null ||
@@ -157,7 +256,7 @@ ISO_ACTION="present"
 case "$ISO" in
   http://* | https://*) [ -f "$ISO_DIR/$ISO_NAME" ] || ISO_ACTION="download" ;;
   */*)
-    [ -r "$ISO" ] || fail "cannot read --iso $ISO"
+    [ -r "$ISO" ] || [ "$ISO_PENDING" -eq 1 ] || fail "cannot read --iso $ISO"
     [ -f "$ISO_DIR/$ISO_NAME" ] || ISO_ACTION="copy"
     ;;
   *) [ -f "$ISO_DIR/$ISO_NAME" ] || fail "--iso $ISO is not in $ISO_DIR" ;;
@@ -199,7 +298,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "All checks passed. Would run:"
   case "$ISO_ACTION" in
     download) echo "  download $ISO -> $ISO_DIR/$ISO_NAME" ;;
-    copy) echo "  copy $ISO -> $ISO_DIR/$ISO_NAME" ;;
+    copy) echo "  put the ISO at $ISO_DIR/$ISO_NAME" ;;
     present) echo "  (ISO $ISO_DIR/$ISO_NAME is already there)" ;;
   esac
   echo "  write $SNIPPET (mode 0600):"

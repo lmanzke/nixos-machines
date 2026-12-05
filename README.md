@@ -19,24 +19,28 @@ it. There is no template to clone.
 
 ## Use
 
-Build the ISO and copy it to the Proxmox host:
+Build the ISO:
 
 ```
 nix build .#installer-iso
-scp result/iso/*.iso root@<proxmox>:/root/nixos-installer.iso
-scp scripts/create-vm.sh root@<proxmox>:/root/
 ```
 
-On the Proxmox host, create the VM. Its name picks the machine:
+Create the VM, from your own computer. Its name picks the machine:
 
 ```
-./create-vm.sh --name autoinstall-test --vmid 120 \
+scripts/create-vm.sh --host root@<proxmox> \
+  --name autoinstall-test --vmid 120 \
   --ip 192.168.1.50/24 --gateway 192.168.1.1 \
-  --iso /root/nixos-installer.iso
+  --iso result/iso/*.iso
 ```
 
-`--dry-run` checks everything and prints the commands without creating anything; `--help`
-lists the options (VLAN tag, storage, sizes). The `local` storage must allow snippets.
+The script works on the Proxmox host over SSH: it uploads the ISO the first time (later runs
+reuse it) and runs the `qm` commands there. Nothing is installed on the host. If you log in as
+a user other than root, add `--sudo`. Extra ssh options go in `SSH_OPTS`, for example
+`SSH_OPTS="-i ~/.ssh/proxmox"`.
+
+`--dry-run` checks everything on the host and prints the commands without creating anything;
+`--help` lists the options (VLAN tag, storage, sizes). The `local` storage must allow snippets.
 
 The install takes a few minutes; the VM's console shows it. Afterwards:
 `ssh admin@192.168.1.50`.
