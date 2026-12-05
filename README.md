@@ -13,7 +13,8 @@ it. There is no template to clone.
 | `flake.nix`            | One `nixosConfigurations` entry per machine, plus the installer      |
 | `hosts/common.nix`     | What every machine shares (boot loader, cloud-init network, SSH)     |
 | `hosts/<name>/`        | One machine: its disk layout (`disko.nix`) and anything of its own   |
-| `installer/`           | The installer ISO and the key it clones this repository with         |
+| `modules/`             | `erase-your-darlings.nix`: a root that is emptied on every boot      |
+| `installer/`           | The installer ISO                                                    |
 | `ssh-keys.nix`         | Public keys that may log in (`admin` on machines, `root` on the ISO) |
 | `scripts/create-vm.sh` | Creates the VM on a Proxmox host                                     |
 
@@ -49,7 +50,7 @@ The install takes a few minutes; the VM's console shows it. Afterwards:
 
 1. The VM boots `scsi0` first, then the ISO. A blank disk is not bootable, so the ISO boots.
 2. Proxmox writes the VM's name into the cloud-init drive. The installer reads it, clones
-   this repository with `installer/deploy-key`, partitions the disk with the machine's
+   this repository over HTTPS, partitions the disk with the machine's
    disko config, runs `nixos-install` and reboots.
 3. From then on the disk boots. The ISO stays attached and is not reached.
 4. The installed machine takes its address, gateway and DNS from the same cloud-init drive.
@@ -67,13 +68,49 @@ reinstall on purpose, log in to the ISO (console, or `ssh root@...`) and run
 
 The ISO does not need rebuilding for a new machine; it clones `main` at install time.
 
-## The key in `installer/`
+## A root that forgets
 
-`installer/deploy-key` is a private key, committed on purpose. It is registered on this
-repository as a read-only deploy key and has no other access. The installer needs it inside
-the image because it clones before anything else exists. Anyone with the ISO or this
-repository can read this repository, and nothing more.
+`modules/erase-your-darlings.nix` follows
+[Erase your darlings](https://grahamc.com/blog/erase-your-darlings/): `/` is a ZFS dataset
+that is rolled back to an empty snapshot on every boot. A machine turns it on with:
 
-To start your own copy: generate a new key pair there, register the public half as a
-read-only deploy key on your repository, set `defaultRepo` in `installer/default.nix`, and
-put your own public keys in `ssh-keys.nix`.
+```nix
+eraseYourDarlings = {
+  enable = true;
+  disk = "/dev/sda";
+  directories = [ "/var/lib/postgresql" ]; # this machine's own state
+};
+```
+
+What survives a reboot:
+
+| Dataset              | Mounted at | Holds                                                    |
+| -------------------- | ---------- | -------------------------------------------------------- |
+| `rpool/local/nix`    | `/nix`     | The system itself; can be rebuilt from this repository   |
+| `rpool/safe/home`    | `/home`    | Home directories                                         |
+| `rpool/safe/persist` | `/persist` | The SSH host key, logs, `/var/lib/nixos`, the machine id |
+
+Anything else written to `/` is gone after the next reboot. A service that keeps state needs
+its directory listed in `directories`, or it starts empty every time. To see what a reboot
+would throw away: `sudo zfs diff rpool/local/root@blank`. Only `rpool/safe` needs a backup.
+
+The module differs from the 2020 article where NixOS has moved on: the rollback is a systemd
+unit in the initrd (the article's `postDeviceCommands` hook no longer exists), datasets carry
+their real mountpoints instead of `mountpoint=legacy`, disko creates the pool and the empty
+snapshot, and the kept paths are bind mounts made by the
+[impermanence](https://github.com/nix-community/impermanence) module.
+
+## A private repository
+
+This repository is public, so the installer clones it over HTTPS and the image holds no key.
+For a private copy, register a read-only deploy key on the repository and pass its private
+half when creating the VM:
+
+```
+scripts/create-vm.sh ... --repo git@github.com:you/machines.git --deploy-key ~/.ssh/machines-deploy
+```
+
+The key goes into the VM's cloud-init snippet on the Proxmox host, not into the image.
+
+To start your own copy, also set `defaultRepo` in `installer/default.nix` and put your own
+public keys in `ssh-keys.nix`.
